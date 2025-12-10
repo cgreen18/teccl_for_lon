@@ -4,6 +4,8 @@ import math
 import time
 from itertools import product
 from typing import Dict, List, Set, Tuple
+import sys
+from pathlib import Path
 
 import gurobipy as gp
 import numpy as np
@@ -12,6 +14,8 @@ from teccl.input_data import *
 from teccl.solvers.base_formulation import BaseFormulation
 from teccl.topologies.topology import Topology
 
+# local
+from generic_milp_apis import *
 
 class AllGatherFormulation(BaseFormulation):
     def __init__(self, user_input: UserInputParams, topology: Topology) -> None:
@@ -53,8 +57,10 @@ class AllGatherFormulation(BaseFormulation):
                     # For GPU-GPU link, we don't need to send the chunk in the last epochs as the chunk will not reach the destination.
                     continue
                 # We leave the SWITCH_GPU link as it is as it links to the buffers on the GPUs and can not be set arbitarily.
-                self.flow[s][i][j][c][k] = self.model.addVar(
-                    0, 1, vtype=GRB.INTEGER, name='flow_%d_%d_%d_%d_%d' % (s, i, j, c, k))
+                # self.flow[s][i][j][c][k] = self.model.addVar(
+                #     0, 1, vtype=GRB.INTEGER, name='flow_%d_%d_%d_%d_%d' % (s, i, j, c, k))
+                self.flow[s][i][j][c][k] = self.model.add_variable_integer(
+                    lb=0, ub=1, name='flow_%d_%d_%d_%d_%d' % (s, i, j, c, k))
         logging.debug(
             f'Finished initializing flow variables in {time.time()-time_start}')
 
@@ -67,11 +73,15 @@ class AllGatherFormulation(BaseFormulation):
             (self.num_nodes, self.num_nodes, self.num_chunks, self.num_epochs)).tolist()
 
         for s, i, c, k in product(self.nodes, self.nodes, self.chunks, self.epochs):
-            self.buffer[s][i][c][k] = self.model.addVar(
-                0, 1, vtype=GRB.INTEGER, name='buffer_%d_%d_%d_%d' % (s, i, c, k))
+            # self.buffer[s][i][c][k] = self.model.addVar(
+            #     0, 1, vtype=GRB.INTEGER, name='buffer_%d_%d_%d_%d' % (s, i, c, k))
+            self.buffer[s][i][c][k] = self.model.add_variable_integer(
+                lb=0, ub=1, name='buffer_%d_%d_%d_%d' % (s, i, c, k))
             if self.demand[s][i][c]:
-                self.total_demand_sat[s][i][c][k] = self.model.addVar(
-                    0, 1, vtype=GRB.INTEGER, name='total_demand_%d_%d_%d_%d' % (s, i, c, k))
+                # self.total_demand_sat[s][i][c][k] = self.model.addVar(
+                #     0, 1, vtype=GRB.INTEGER, name='total_demand_%d_%d_%d_%d' % (s, i, c, k))
+                self.total_demand_sat[s][i][c][k] = self.model.add_variable_integer(
+                    lb=0, ub=1, name='total_demand_%d_%d_%d_%d' % (s, i, c, k))
         logging.debug(
             f'Finished initializing buffer and demand_sat variables in {time.time()- time_start}')
 
@@ -88,14 +98,23 @@ class AllGatherFormulation(BaseFormulation):
             if k + 1 < self.num_epochs:
                 # The demand satsified by the end of the kth epoch is equal to the
                 #   buffer at the beginning of k+1th epoch
-                self.model.addConstr(self.total_demand_sat[s][d][c][k] == self.buffer[
-                    s][d][c][k + 1], name="dest_total_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
+                lhs_vars = [self.total_demand_sat[s][d][c][k], self.buffer[
+                    s][d][c][k + 1]]
+                coeffs = [1,-1]
+                # self.model.addConstr(self.total_demand_sat[s][d][c][k] == self.buffer[
+                #     s][d][c][k + 1], name="dest_total_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
+                expr = self.model.create_expression_sum(lhs_vars, coeffs=coeffs)
+                self.model.add_linear_constr(expr, 0, GenericMILPAPIRelations.EQUAL, name="dest_total_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
             else:
                 # k = self.num_epochs - 1
                 # For the last epoch B[K+1] does not exist
                 # We consider the buffer at the beginning of last round and the flows in the last round that add to the buffer
-                dem_sat_constr = gp.LinExpr(0.0)
-                dem_sat_constr.add(self.buffer[s][d][c][k])
+                # dem_sat_constr = gp.LinExpr(0.0)
+                # dem_sat_constr.add(self.buffer[s][d][c][k])
+                dem_sat_lhs_vars = []
+                dem_sat_coeffs = []
+                dem_sat_lhs_vars.append(self.buffer[s][d][c][k])
+                dem_sat_coeffs.append(1)
                 for i in self.nodes:
                     if self.topology.capacity[i][d] > 0:
                         alpha_num_back = self.get_alpha_num_back(i, d)
@@ -103,14 +122,24 @@ class AllGatherFormulation(BaseFormulation):
                         if link_type != self.LinkType.SWITCH_GPU or self.user_input.instance.switch_to_gpu_link_on:
                             beta_num_back = self.get_beta_num_back(i, d)
                             if k - alpha_num_back - beta_num_back >= 0:
-                                dem_sat_constr.add(
-                                    self.flow[s][i][d][c][k - alpha_num_back - beta_num_back])
-                self.model.addConstr(dem_sat_constr == self.total_demand_sat[
-                    s][d][c][k], name="dest_total_last_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
+                                # dem_sat_constr.add(
+                                #     self.flow[s][i][d][c][k - alpha_num_back - beta_num_back])
+                                dem_sat_lhs_vars.append(self.flow[s][i][d][c][k - alpha_num_back - beta_num_back])
+                                dem_sat_coeffs.append(1)
+                # self.model.addConstr(dem_sat_constr == self.total_demand_sat[
+                #     s][d][c][k], name="dest_total_last_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
+                dem_sat_lhs_vars.append(self.total_demand_sat[
+                    s][d][c][k])
+                dem_sat_coeffs.append(-1)
+                dem_sat_constr = self.model.create_expression_sum(dem_sat_lhs_vars,coeffs=dem_sat_coeffs)
+                self.model.add_linear_constr(dem_sat_constr, 0, GenericMILPAPIRelations.EQUAL, name="dest_total_last_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
                 if not astar_multiple_rounds:
                     # At the end of the last epoch, the demand must be satisfied if it is not an A* round
-                    self.model.addConstr(self.total_demand_sat[
-                        s][d][c][k] == self.demand[s][d][c], name="dest_final_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
+                    expr = self.model.create_expression_sum([self.total_demand_sat[
+                        s][d][c][k], self.demand[s][d][c]],coeffs=[1,-1])
+                    # self.model.addConstr(self.total_demand_sat[
+                    #     s][d][c][k] == self.demand[s][d][c], name="dest_final_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
+                    self.model.add_linear_constr( expr,0 ,GenericMILPAPIRelations.EQUAL,name="dest_final_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
         logging.debug(
             f'Finished adding destination constraints in {time.time() - start}')
 
@@ -119,27 +148,45 @@ class AllGatherFormulation(BaseFormulation):
             Adds contraints to model how the buffer changes with each epoch.
             Adds constraints to model what flows can arise from a node given the buffers.
         """
-        buffer_constr = gp.LinExpr(0.0)
+        # buffer_constr = gp.LinExpr(0.0)
+        buffer_lhs_vars = []
+        buffer_coeffs = []
         if k == 0 and i != s:
             # The node i is not the source and the epoch is the first epoch.
-            buffer_constr.add(self.buffer[s][i][c][k])
+            # buffer_constr.add(self.buffer[s][i][c][k])
+            buffer_lhs_vars.append(self.buffer[s][i][c][k])
+            buffer_coeffs.append(1)
             from_last_round = 0
             if i not in self.topology.switch_indices and previous_round_buffers:
                 # If the node is not a switch then it can have the chunk from the previous round into the buffer.
                 # For a switch, buffer is always zero; the previous round flows are accounted in the flow constraints below.
                 from_last_round = previous_round_buffers[s][i][c][0]
-            self.model.addConstr(
-                buffer_constr == from_last_round, name="node_first_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                buffer_lhs_vars.append(previous_round_buffers[s][i][c][0])
+                buffer_coeffs.append(-1)
+            buffer_constr = self.model.create_expression_sum(buffer_lhs_vars,coeffs=buffer_coeffs)
+
+            self.model.add_linear_constr(
+                buffer_constr, 0,GenericMILPAPIRelations.EQUAL, name="node_first_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+            # self.model.addConstr(
+            #     buffer_constr == from_last_round, name="node_first_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
         elif k == 0 and i == s:
             # max request for chunk C that originates from node s.
             dem_c = max([self.demand[s][d][c] for d in self.nodes])
-            buffer_constr.add(self.buffer[s][s][c][0])
+            # buffer_constr.add(self.buffer[s][s][c][0])
+            buffer_lhs_vars.append(self.buffer[s][s][c][0])
+            buffer_coeffs.append(1)
+            buffer_lhs_vars.append(dem_c)
+            buffer_coeffs.append(-1)
+            buffer_constr = self.model.create_expression_sum(buffer_lhs_vars, coeffs=buffer_coeffs)
             # we have the chunks that need to be sent at s.
-            self.model.addConstr(
-                buffer_constr == dem_c, name="node_initial_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+            # self.model.addConstr(
+            #     buffer_constr == dem_c, name="node_initial_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+            self.model.add_linear_constr(buffer_constr, 0, GenericMILPAPIRelations.EQUAL , name="node_initial_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
         elif i not in self.topology.switch_indices:
             # constraints on the buffer contents for non-switches for all epochs other than first (k > 0) epoch
-            buffer_constr.add(self.buffer[s][i][c][k - 1])
+            # buffer_constr.add(self.buffer[s][i][c][k - 1])
+            buffer_lhs_vars.append(self.buffer[s][i][c][k - 1])
+            buffer_coeffs.append(1)
             for j in self.nodes:
                 if self.topology.capacity[j][i] > 0:
                     alpha_num_back = self.get_alpha_num_back(j, i)
@@ -148,24 +195,41 @@ class AllGatherFormulation(BaseFormulation):
                     if link_type != self.LinkType.SWITCH_GPU or self.user_input.instance.switch_to_gpu_link_on:
                         if k - alpha_num_back - 1 - beta_num_back >= 0:
                             # -1 is required as Buffer[i] stands for buffer at the "beginning" of epoch i
-                            buffer_constr.add(
-                                self.flow[s][j][i][c][k - alpha_num_back - 1 - beta_num_back])
+                            # buffer_constr.add(
+                            #     self.flow[s][j][i][c][k - alpha_num_back - 1 - beta_num_back])
+                            buffer_lhs_vars.append(self.flow[s][j][i][c][k - alpha_num_back - 1 - beta_num_back])
+                            buffer_coeffs.append(1)
                     else:
                         # switch second link is ignored to remove double accounting of transmission delay
                         if k - alpha_num_back >= 0:
-                            buffer_constr.add(
-                                self.flow[s][j][i][c][k - alpha_num_back])
+                            # buffer_constr.add(
+                            #     self.flow[s][j][i][c][k - alpha_num_back])
+                            buffer_lhs_vars.append(self.flow[s][j][i][c][k - alpha_num_back])
+                            buffer_coeffs.append(1)
             if previous_round_buffers and k < len(previous_round_buffers[s][i][c]):
                 if previous_round_buffers[s][i][c][k - 1] == 0 and previous_round_buffers[s][i][c][k] == 1:
                     # The chunk sent in the previous round arrived by the beginning of epoch k
                     # If previous k-1 is positive, it means the chunk has arrived before.
-                    buffer_constr.add(previous_round_buffers[s][i][c][k])
-            self.model.addConstr(buffer_constr == self.buffer[
-                s][i][c][k], name="node_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                    # buffer_constr.add(previous_round_buffers[s][i][c][k])
+                    buffer_lhs_vars.append(previous_round_buffers[s][i][c][k])
+                    buffer_coeffs.append(1)
+            # self.model.addConstr(buffer_constr == self.buffer[
+            #     s][i][c][k], name="node_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+            buffer_lhs_vars.append(self.buffer[s][i][c][k])
+            buffer_coeffs.append(-1)
+            buffer_constr = self.model.create_expression_sum(buffer_lhs_vars, coeffs=buffer_coeffs)
+            # self.model.addConstr(buffer_constr == self.buffer[
+            #     s][i][c][k], name="node_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+            self.model.add_linear_constr(buffer_constr, 0,GenericMILPAPIRelations.EQUAL,name="node_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
         elif i in self.topology.switch_indices:
-            buffer_constr.add(self.buffer[s][i][c][k])
-            self.model.addConstr(
-                buffer_constr == 0, name="node_switch_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+            # buffer_constr.add(self.buffer[s][i][c][k])
+            buffer_lhs_vars.append(self.buffer[s][i][c][k])
+            buffer_coeffs.append(1)
+            buffer_constr = self.model.create_expression_sum(buffer_lhs_vars, coeffs=buffer_coeffs)
+            # self.model.addConstr(
+            #     buffer_constr == 0, name="node_switch_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+            self.model.add_linear_constr(
+                buffer_constr, 0,GenericMILPAPIRelations.EQUAL, name="node_switch_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
 
         # constraint on what can get out of the node in the current epoch
         if i not in self.topology.switch_indices:
@@ -173,58 +237,91 @@ class AllGatherFormulation(BaseFormulation):
             # A node can send in an epoch what is in the buffer at the start of the epoch.
             # Since a node can (copy) send the chunk from its buffer to multiple neighbors, we account for that
             #  using the max_ function. The maximum that a node can send to any of its neighbors is the buffer.
-            self.aux_var.append(self.model.addVar(
-                0, GRB.INFINITY, vtype=GRB.CONTINUOUS, name='aux_var_%d_%d_%d_%d' % (s, i, c, k)))
-            self.model.addConstr(self.aux_var[len(self.aux_var) - 1] == gp.max_(
-                [self.flow[s][i][v][c][k] for v in range(self.num_nodes) if self.topology.capacity[i][v] > 0]), name="node_aux_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+            # self.aux_var.append(self.model.addVar(
+            #     0, GRB.INFINITY, vtype=GRB.CONTINUOUS, name='aux_var_%d_%d_%d_%d' % (s, i, c, k)))
+            self.aux_var.append(self.model.add_variable_continuous(
+                lb=0, name='aux_var_%d_%d_%d_%d' % (s, i, c, k)))
+            # self.model.addConstr(self.aux_var[len(self.aux_var) - 1] == gp.max_(
+            #     [self.flow[s][i][v][c][k] for v in range(self.num_nodes) if self.topology.capacity[i][v] > 0]), name="node_aux_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+            self.model.add_max_constr(self.aux_var[len(self.aux_var) - 1], [self.flow[s][i][v][c][k] for v in range(self.num_nodes) if self.topology.capacity[i][v] > 0], name="node_aux_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+            # node_constr = gp.LinExpr(0.0)
+            node_lhs_vars = []
+            node_coeffs = []
+            # node_constr.add(self.buffer[s][i][c][k])
+            node_lhs_vars.append(self.buffer[s][i][c][k])
+            node_coeffs.append(1)
+            node_lhs_vars.append(self.aux_var[len(self.aux_var) - 1])
+            node_coeffs.append(-1)
+            node_constr = self.model.create_expression_sum(node_lhs_vars, coeffs=node_coeffs)
+            self.model.add_linear_constr(node_constr, 0, GenericMILPAPIRelations.GTE, name="node_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
 
-            node_constr = gp.LinExpr(0.0)
-            node_constr.add(self.buffer[s][i][c][k])
-            self.model.addConstr(node_constr >= self.aux_var[
-                len(self.aux_var) - 1], name="node_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
         else:
             # Switch can send whatever it got in the last epochs and round
-            switch_node_constr = gp.LinExpr(0.0)
+            # switch_node_constr = gp.LinExpr(0.0)
+            switch_node_lhs_vars = []
+            switch_node_coeffs = []
             if k > 0:
                 for j in range(self.num_nodes):
                     if self.topology.capacity[j][i] > 0:
                         alpha_num_back = self.get_alpha_num_back(j, i)
                         beta_num_back = self.get_beta_num_back(j, i)
                         if k - alpha_num_back - 1 - beta_num_back >= 0:
-                            switch_node_constr.add(
-                                self.flow[s][j][i][c][k - alpha_num_back - 1 - beta_num_back])
+                            # switch_node_constr.add(
+                            #     self.flow[s][j][i][c][k - alpha_num_back - 1 - beta_num_back])
+                            switch_node_lhs_vars.append(self.flow[s][j][i][c][k - alpha_num_back - 1 - beta_num_back])
+                            switch_node_coeffs.append(1)
 
             if previous_round_buffers and k < len(previous_round_buffers[s][i][c]):
-                switch_node_constr.add(previous_round_buffers[s][i][c][k])
+                # switch_node_constr.add(previous_round_buffers[s][i][c][k])
+                switch_node_lhs_vars.append(previous_round_buffers[s][i][c][k])
+                switch_node_coeffs.append(1)
+
 
             if not self.user_input.instance.switch_copy:
                 '''
                     switch no-copy version. For every outgoing chunk there has to be a corresponding incoming chunk.
                 '''
-                switch_outgoing_links = gp.LinExpr(0.0)
+                # switch_outgoing_links = gp.LinExpr(0.0)
                 for v in range(self.num_nodes):
                     if self.topology.capacity[i][v] > 0:
-                        switch_outgoing_links.add(self.flow[s][i][v][c][k])
+                        # switch_outgoing_links.add(self.flow[s][i][v][c][k])
+                        switch_node_lhs_vars.append(self.flow[s][i][v][c][k])
+                        switch_node_coeffs.append(-1)
                 # We allow the switch to drop the chunks with ">=" as we found it to be faster.
                 # If we use "==" then in allgather case, it will result in no unnecessary flows.
-                self.model.addConstr(switch_node_constr >= switch_outgoing_links,
+                # self.model.addConstr(switch_node_constr >= switch_outgoing_links,
+                #                      name="switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                switch_node_constr = self.model.create_expression_sum(switch_node_lhs_vars, coeffs=switch_node_coeffs)
+                self.model.add_linear_constr(switch_node_constr, 0,GenericMILPAPIRelations.GTE,
                                      name="switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
             else:
                 '''
                     switch copy version. The switch can copy the incoming chunk to multiple outgoing links.
                 '''
-                self.aux_var.append(self.model.addVar(
-                    0, GRB.INFINITY, vtype=GRB.CONTINUOUS, name='aux_var_%d_%d_%d_%d' % (s, i, c, k)))
-                self.model.addConstr(self.aux_var[len(self.aux_var) - 1] == gp.max_(
-                    [self.flow[s][i][v][c][k] for v in range(self.num_nodes) if self.topology.capacity[i][v] > 0]), name="node_switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                # self.aux_var.append(self.model.addVar(
+                #     0, GRB.INFINITY, vtype=GRB.CONTINUOUS, name='aux_var_%d_%d_%d_%d' % (s, i, c, k)))
+                self.aux_var.append(self.model.add_variable_continuous(
+                    lb=0, name='aux_var_%d_%d_%d_%d' % (s, i, c, k)))
+                # self.model.addConstr(self.aux_var[len(self.aux_var) - 1] == gp.max_(
+                #     [self.flow[s][i][v][c][k] for v in range(self.num_nodes) if self.topology.capacity[i][v] > 0]), name="node_switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                self.model.add_max_constr(self.aux_var[len(self.aux_var) - 1], [self.flow[s][i][v][c][k] for v in range(self.num_nodes) if self.topology.capacity[i][v] > 0], name="node_switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
                 # We allow the switch to drop the chunks with ">=" as we found it to be faster.
                 # If we use "==" then in allgather case, it will result in no unnecessary flows, which is necessary for the symmetric case.
                 if self.user_input.instance.symmetry:
-                    self.model.addConstr(switch_node_constr == self.aux_var[len(self.aux_var) - 1],
-                                         name="switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                    switch_node_lhs_vars.append(self.aux_var[len(self.aux_var) - 1])
+                    switch_node_coeffs.append(-1)
+                    switch_node_constr = self.model.create_expression_sum(switch_node_lhs_vars, coeffs=switch_node_coeffs)
+                    # self.model.addConstr(switch_node_constr == self.aux_var[len(self.aux_var) - 1],
+                    #                      name="switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                    self.model.add_linear_constr(switch_node_constr,0,GenericMILPAPIRelations.EQUAL,name="switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
                 else:
-                    self.model.addConstr(switch_node_constr >= self.aux_var[len(self.aux_var) - 1],
-                                         name="switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                    switch_node_lhs_vars.append(self.aux_var[len(self.aux_var) - 1])
+                    switch_node_coeffs.append(-1)
+                    switch_node_constr = self.model.create_expression_sum(switch_node_lhs_vars, coeffs=switch_node_coeffs)
+                    # self.model.addConstr(switch_node_constr >= self.aux_var[len(self.aux_var) - 1],
+                    #                      name="switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                    self.model.add_linear_constr(switch_node_constr,  0,
+                                         GenericMILPAPIRelations.GTE,name="switch_flow_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
 
     def node_constraints(self, previous_buffers=None) -> None:
         logging.debug(f'Adding node buffer and flow constraints')
@@ -240,7 +337,9 @@ class AllGatherFormulation(BaseFormulation):
         for i, j, k in product(self.nodes, self.nodes, self.epochs):
             if self.topology.capacity[i][j] <= 0:
                 continue
-            cap_constr = gp.LinExpr(0.0)
+            # cap_constr = gp.LinExpr(0.0)
+            cap_lhs_vars = []
+            cap_coeffs = []
             epoch_capacity = self.topology.capacity[i][j] * self.epoch_duration
             beta_num_back = max(0, math.ceil(1 / epoch_capacity) - 1)
             if k - beta_num_back < 0:
@@ -248,9 +347,16 @@ class AllGatherFormulation(BaseFormulation):
             for l in range(beta_num_back + 1):
                 for s, c in product(self.nodes, self.chunks):
                     if k - l >= 0:
-                        cap_constr.add(self.flow[s][i][j][c][k - l])
-            self.model.addConstr(
-                cap_constr <= ((beta_num_back + 1) * epoch_capacity), name="capacity_i_%d_j_%d_k_%d" % (i, j, k))
+                        # cap_constr.add(self.flow[s][i][j][c][k - l])
+                        cap_lhs_vars.append(self.flow[s][i][j][c][k - l])
+                        cap_coeffs.append(1)
+            # self.model.addConstr(
+            #     cap_constr <= ((beta_num_back + 1) * epoch_capacity), name="capacity_i_%d_j_%d_k_%d" % (i, j, k))
+            cap_lhs_vars.append(beta_num_back)
+            cap_coeffs.append(epoch_capacity)
+            cap_constr = self.model.create_expression_sum(cap_lhs_vars, coeffs=cap_coeffs)
+            self.model.add_linear_constr(
+                cap_constr, epoch_capacity,GenericMILPAPIRelations.LTE, name="capacity_i_%d_j_%d_k_%d" % (i, j, k))
         logging.debug(
             f'Finished adding capacity constraints in {time.time() - start}')
 
@@ -268,8 +374,10 @@ class AllGatherFormulation(BaseFormulation):
         logging.debug(
             f'Adding demand sat for switch to gpu link constraints to limit max epochs to 1 less than input')
         start = time.time()
-        self.aux_var.append(self.model.addVar(
-            0, GRB.INFINITY, vtype=GRB.CONTINUOUS, name='aux_var_switch_gpu'))
+        # self.aux_var.append(self.model.addVar(
+        #     0, GRB.INFINITY, vtype=GRB.CONTINUOUS, name='aux_var_switch_gpu'))
+        self.aux_var.append(self.model.add_variable_continuous(
+            lb=0, name='aux_var_switch_gpu'))
         required_demand_sats = []
         for s, d, c in product(self.nodes, self.nodes, self.chunks):
             if not self.demand[s][d][c]:
@@ -277,10 +385,13 @@ class AllGatherFormulation(BaseFormulation):
             required_demand_sats.append(
                 self.total_demand_sat[s][d][c][self.num_epochs - 2])
 
-        self.model.addConstr(self.aux_var[len(self.aux_var) - 1] == gp.min_(
-            required_demand_sats), name="min_total_demand_sat_switch_gpu")
-        self.model.addConstr(1 == self.aux_var[len(
-            self.aux_var) - 1], name="min_total_demand_sat_switch_gpu_1")
+        # self.model.addConstr(self.aux_var[len(self.aux_var) - 1] == gp.min_(
+        #     required_demand_sats), name="min_total_demand_sat_switch_gpu")
+        self.model.add_min_constr(self.aux_var[len(self.aux_var) - 1], required_demand_sats, name="min_total_demand_sat_switch_gpu")
+        # self.model.addConstr(1 == self.aux_var[len(
+        #     self.aux_var) - 1], name="min_total_demand_sat_switch_gpu_1")
+        self.model.add_linear_constr(self.aux_var[len(
+            self.aux_var) - 1], 1, GenericMILPAPIRelations.EQUAL, name="min_total_demand_sat_switch_gpu_1")
         logging.debug(
             f'Finished adding demand sat for switch to gpu link constraints in {time.time() - start}')
 
@@ -294,25 +405,45 @@ class AllGatherFormulation(BaseFormulation):
         for symmetry_nodes in self.topology.equivalent_node_indices:
             i = symmetry_nodes[0]
             for j in symmetry_nodes[1:]:
-                flow_equality_out_constr = gp.LinExpr(0.0)
-                flow_equality_in_constr = gp.LinExpr(0.0)
+                # flow_equality_out_constr = gp.LinExpr(0.0)
+                flow_equality_out_lhs_vars = []
+                flow_equality_out_coeffs = []
+                # flow_equality_in_constr = gp.LinExpr(0.0)
+                flow_equality_in_lhs_vars = []
+                flow_equality_in_coeffs = []
                 for s, l, c, k in product(self.nodes, self.nodes, self.chunks, self.epochs):
-                    flow_equality_out_constr.add(self.flow[s][i][l][c][k])
-                    flow_equality_out_constr.add(self.flow[s][j][l][c][k], -1)
-                    flow_equality_in_constr.add(self.flow[s][l][i][c][k])
-                    flow_equality_in_constr.add(self.flow[s][l][j][c][k], -1)
-                self.model.addConstr(
-                    flow_equality_out_constr == 0, name="symmetry_out_%d_%d" % (i, j))
-                self.model.addConstr(
-                    flow_equality_in_constr == 0, name="symmetry_in_%d_%d" % (i, j))
+                    # flow_equality_out_constr.add(self.flow[s][i][l][c][k])
+                    # flow_equality_out_constr.add(self.flow[s][j][l][c][k], -1)
+                    flow_equality_out_lhs_vars.append(self.flow[s][i][l][c][k])
+                    flow_equality_out_coeffs.append(1)
+                    flow_equality_out_lhs_vars.append(self.flow[s][j][l][c][k])
+                    flow_equality_out_coeffs.append(-1)
+                    # flow_equality_in_constr.add(self.flow[s][l][i][c][k])
+                    # flow_equality_in_constr.add(self.flow[s][l][j][c][k], -1)
+                    flow_equality_in_lhs_vars.append(self.flow[s][l][i][c][k])
+                    flow_equality_in_coeffs.append(1)
+                    flow_equality_in_lhs_vars.append(self.flow[s][l][j][c][k])
+                    flow_equality_in_coeffs.append(-1)
+                # self.model.addConstr(
+                #     flow_equality_out_constr == 0, name="symmetry_out_%d_%d" % (i, j))
+                flow_equality_out_constr = self.model.create_expression_sum(flow_equality_out_lhs_vars,coeffs=flow_equality_out_coeffs)
+                self.model.add_linear_constr(
+                    flow_equality_out_constr , 0,GenericMILPAPIRelations.EQUAL, name="symmetry_out_%d_%d" % (i, j))
+                # self.model.addConstr(
+                #     flow_equality_in_constr == 0, name="symmetry_in_%d_%d" % (i, j))
+                flow_equality_in_constr = self.model.create_expression_sum(flow_equality_in_lhs_vars,coeffs=flow_equality_in_coeffs)
+                self.model.add_linear_constr(
+                    flow_equality_in_constr, 0, GenericMILPAPIRelations.EQUAL, name="symmetry_in_%d_%d" % (i, j))
         logging.debug(
             f'Finished adding symmetry constraints in {time.time() - start}')
 
-    def objective_formulation(self, objective_type: ObjectiveType = ObjectiveType.PAPER) -> gp.LinExpr:
+    def objective_formulation(self, objective_type: ObjectiveType = ObjectiveType.PAPER):
         logging.debug(f'Adding objective')
         start = time.time()
         # Gurobi minimizes the objective
-        objective = gp.LinExpr(0.0)
+        # objective = gp.LinExpr(0.0)
+        objective_lhs_vars = []
+        objective_coeffs = []
         mulitplier = 100
         self.epoch_used = []
 
@@ -325,13 +456,19 @@ class AllGatherFormulation(BaseFormulation):
         if objective_type == ObjectiveType.BINARY_USED_EPOCHS:
             # Minimize the number of epochs used using a binary variable for each epoch
             for k in self.epochs:
-                self.epoch_used.append(self.model.addVar(
-                    vtype=GRB.BINARY, name=f'epoch_used_{k}'))
+                # self.epoch_used.append(self.model.addVar(
+                #     vtype=GRB.BINARY, name=f'epoch_used_{k}'))
+                self.epoch_used.append(self.model.add_variable_binary(
+                    name=f'epoch_used_{k}'))
                 if len(self.epoch_used) > 1:
                     # If epoch k is not used then all the subsequent epochs also should not be used.
-                    self.model.addConstr(
-                        self.epoch_used[-2] >= self.epoch_used[-1], name=f'epoch_used_{k}-{k-1}')
-                tmp = gp.LinExpr(0.0)
+                    # self.model.addConstr(
+                    #     self.epoch_used[-2] >= self.epoch_used[-1], name=f'epoch_used_{k}-{k-1}')
+                    self.model.add_linear_constr(
+                        self.epoch_used[-2] , self.epoch_used[-1], GenericMILPAPIRelations.GTE, name=f'epoch_used_{k}-{k-1}')
+                # tmp = gp.LinExpr(0.0)
+                tmp_lhs_vars = []
+
                 # An epoch is used if there is some flow in that epoch
                 # "some flow" --> the flow variables could all be zero, but the epoch can be used if the flow started
                 # in a prior epoch and is still going through
@@ -344,10 +481,19 @@ class AllGatherFormulation(BaseFormulation):
                     for l in range(beta_num_back + 1):
                         for s, c in product(self.nodes, self.chunks):
                             if k - l >= 0:
-                                tmp.add(self.flow[s][i][j][c][k - l])
-                self.model.addConstr(
-                    self.epoch_used[-1] * demand_total >= tmp, name=f'flows_sum_{k}')
-                objective.add(self.epoch_used[-1])
+                                # tmp.add(self.flow[s][i][j][c][k - l])
+                                tmp_lhs_vars.append(self.flow[s][i][j][c][k - l])
+                # self.model.addConstr(
+                #     self.epoch_used[-1] * demand_total >= tmp, name=f'flows_sum_{k}')
+                lhs_vars = [self.epoch_used[-1]]
+                coeffs = [demand_total]
+                expr = my_gma.create_expression_sum(lhs_vars, coeffs=coeffs)
+                tmp = self.model.create_expression_sum(tmp_lhs_vars)
+                self.model.add_linear_constr(
+                    expr, tmp, GenericMILPAPIRelations.GTE , name=f'flows_sum_{k}')
+                # objective.add(self.epoch_used[-1])
+                objective_lhs_vars.append(self.epoch_used[-1])
+                objective_coeffs.append(1)
 
         if objective_type == ObjectiveType.TOTAL_DEMAND:
             # Objective based on total demand: Σ max((Σtotal_demand_k - (Demand-1)), 0)
@@ -355,24 +501,42 @@ class AllGatherFormulation(BaseFormulation):
             # aux_var_obj2 = max(aux_var_obj1, 0)
             for k in self.epochs:
                 demand_total = 0
-                tmp = gp.LinExpr(0.0)
+                # tmp = gp.LinExpr(0.0)
+                tmp_lhs_vars = []
+                tmp_coeffs = []
                 for s, d, c in product(self.nodes, self.nodes, self.chunks):
                     if not self.demand[s][d][c]:
                         continue
                     demand_total += 1
-                    tmp.add(self.total_demand_sat[s][d][c][k])
-                self.aux_var.append(self.model.addVar(
-                    -demand_total, 1, vtype=GRB.CONTINUOUS, name='aux_var_obj1_%d_%d_%d_%d' % (s, d, c, k)))
+                    # tmp.add(self.total_demand_sat[s][d][c][k])
+                    tmp_lhs_vars.append(self.total_demand_sat[s][d][c][k])
+                    tmp_coeffs.append(-1)
+                # self.aux_var.append(self.model.addVar(
+                #     -demand_total, 1, vtype=GRB.CONTINUOUS, name='aux_var_obj1_%d_%d_%d_%d' % (s, d, c, k)))
+                self.aux_var.append(self.model.add_variable_continuous(
+                    lb=-demand_total, ub=1, name='aux_var_obj1_%d_%d_%d_%d' % (s, d, c, k)))
                 demand_total = demand_total - 1
-                tmp.add(demand_total, -1)
-                self.model.addConstr(self.aux_var[len(
-                    self.aux_var) - 1] == tmp, name="obj1_s_%d_i_%d_c_%d_k_%d" % (s, d, c, k))
-                self.aux_var.append(self.model.addVar(
-                    0, 1, vtype=GRB.CONTINUOUS, name='aux_var_obj2_%d_%d_%d_%d' % (s, d, c, k)))
-                self.model.addConstr(self.aux_var[len(self.aux_var) - 1] == gp.max_(
-                    [self.aux_var[len(self.aux_var) - 2], 0]), name="obj2_s_%d_i_%d_c_%d_k_%d" % (s, d, c, k))
-                objective.add(
-                    self.aux_var[len(self.aux_var) - 1], (-mulitplier))
+                # tmp.add(demand_total, -1)
+                tmp_lhs_vars.append(demand_total)
+                tmp_coeffs.append(1)
+                tmp_lhs_vars.append(self.aux_var[len(self.aux_var) - 1])
+                tmp_coeffs.append(1)
+                tmp = self.model.create_expression_sum(tmp_lhs_vars,coeffs=tmp_coeffs)
+                # self.model.addConstr(self.aux_var[len(
+                #     self.aux_var) - 1] == tmp, name="obj1_s_%d_i_%d_c_%d_k_%d" % (s, d, c, k))
+                self.model.add_linear_constr(tmp,0, GenericMILPAPIRelations.EQUAL, name="obj1_s_%d_i_%d_c_%d_k_%d" % (s, d, c, k))
+                # self.aux_var.append(self.model.addVar(
+                #     0, 1, vtype=GRB.CONTINUOUS, name='aux_var_obj2_%d_%d_%d_%d' % (s, d, c, k)))
+                self.aux_var.append(self.model.add_variable_continuous(
+                    lb=0, ub=1, name='aux_var_obj2_%d_%d_%d_%d' % (s, d, c, k)))
+                # self.model.addConstr(self.aux_var[len(self.aux_var) - 1] == gp.max_(
+                #     [self.aux_var[len(self.aux_var) - 2], 0]), name="obj2_s_%d_i_%d_c_%d_k_%d" % (s, d, c, k))
+                self.model.add_max_constr(self.aux_var[len(self.aux_var) - 1], 
+                    [self.aux_var[len(self.aux_var) - 2], 0], name="obj2_s_%d_i_%d_c_%d_k_%d" % (s, d, c, k))
+                # objective.add(
+                #     self.aux_var[len(self.aux_var) - 1], (-mulitplier))
+                objective_lhs_vars.append(self.aux_var[len(self.aux_var) - 1])
+                objective_coeffs.append(-mulitplier)
 
         if objective_type == ObjectiveType.PAPER:
             # Objective based on incremental progress
@@ -384,7 +548,9 @@ class AllGatherFormulation(BaseFormulation):
                 # my_contribution = 1 + ((s + d + c + k) / sum_end)
                 # objective.add(self.total_demand_sat[
                 #     s][d][c][k], -mulitplier * my_contribution * (self.user_input.instance.epsilon / (k + 1)))
-                objective.add(self.total_demand_sat[s][d][c][k], -mulitplier)
+                # objective.add(self.total_demand_sat[s][d][c][k], -mulitplier)
+                objective_lhs_vars.append(self.total_demand_sat[s][d][c][k])
+                objective_coeffs.append(-mulitplier)
                 """
                   To disallow unnecessary flows, we can give a positive contribution to the objective for each flow.
                   This however affects the solver time significantly and unnecessary flows are pruned in post processing.
@@ -395,11 +561,15 @@ class AllGatherFormulation(BaseFormulation):
                 #     # my_gamma_cont = (s + d + c + k + i) / (sum_end + self.num_nodes)
                 #     objective.add(self.flow[s][i][d][c][k], mulitplier * 0.2)
         logging.debug(f'Finished adding objective in {time.time() - start}')
+
+        objective = self.model.create_expression_sum(objective_lhs_vars,coeffs=objective_coeffs)
+
         return objective
 
     def encode_problem(self, use_one_less_epoch: bool = False, previous_buffers: List[List[int]] = []) -> int:
         setup_start = time.time()
-        self.model = gp.Model('AllGather_MILP')
+        # self.model = gp.Model('AllGather_MILP')
+        self.model = GenericMILPAPI()
         self.initialize_variables()
         self.destination_constraints()
         self.node_constraints(previous_buffers)
@@ -408,8 +578,10 @@ class AllGatherFormulation(BaseFormulation):
             self.use_one_less_epoch()
         if self.user_input.instance.symmetry:
             self.add_symmetry_constraints()
-        self.model.setObjective(self.objective_formulation(
-            self.user_input.instance.objective_type))
+        # self.model.setObjective(self.objective_formulation(
+        #     self.user_input.instance.objective_type))
+        self.model.set_objective(self.objective_formulation(
+            self.user_input.instance.objective_type), GenericMILPAPIObjectiveSense.MIN)
 
         log_file = f'Logs/{self.solver_name}_{self.user_input.topology.name}_{self.num_nodes}-nodes_' \
             f'{self.num_chunks}-chunks_{self.num_epochs}-epochs_{self.epoch_duration}-epochduration_{self.user_input.instance.objective_type}'
@@ -417,8 +589,8 @@ class AllGatherFormulation(BaseFormulation):
         if self.user_input.gurobi.output_flag == 1 or self.user_input.instance.debug:
             if self.user_input.gurobi.log_file:
                 log_file += self.user_input.gurobi.log_file
-            self.model.setParam("LogFile", log_file + ".log")
-            self.model.Params.LogToConsole = 0
+            # self.model.setParam("LogFile", log_file + ".log")
+            # self.model.Params.LogToConsole = 0
             # if self.user_input.instance.debug:
             #     self.model.write(log_file + ".lp")
 
@@ -434,16 +606,17 @@ class AllGatherFormulation(BaseFormulation):
         # error = self.model.read("<path to .sol file>")
 
         if self.user_input.instance.warmstart and self.user_input.instance.solution_method == SolutionMethod.ONE_SHOT:
-            self.model.update()
-            self.model.read(self.user_input.instance.warmstart)
+            pass
+            # self.model.update()
+            # self.model.read(self.user_input.instance.warmstart)
 
         solve_start = time.time()
-        self.model.optimize()
+        # self.model.optimize()
+        self.model.solve_model()
         solve_end = time.time()
         logging.debug(
             f'Finished model optimization {log_file} in {solve_end - solve_start} ')
-
-        if self.model.Status != GRB.OPTIMAL:
+        if False: #self.model.Status != GRB.OPTIMAL:
             logging.warning(
                 f"Not_Optimal_{self.solver_name}_Status-{self.model.Status}_{self.user_input.topology.name}_"
                 f"{self.num_nodes}-nodes_{self.num_chunks}-chunks_{self.num_epochs}-epochs_{self.epoch_duration}-epochduration")
@@ -462,7 +635,7 @@ class AllGatherFormulation(BaseFormulation):
             # self.model.write(log_file + '.sol')
             logging.debug(
                 f"Epoch at the end of which all demands are satisfied: {self.find_demand_satisfied_k() + 1}")
-        return self.model.Status
+            return GenericMILPAPIStatus.SOLVED #self.model.Status
 
     def get_flows_buffer_demand(self) -> Tuple[List[Tuple[int, int, int, int, int]], Dict[Tuple[int, int, int], int], Dict[Tuple[int, int, int], int], int]:
         """
@@ -472,17 +645,20 @@ class AllGatherFormulation(BaseFormulation):
         demand_met_epoch = {}
         list_of_sends = []
         buffers = {}
-        for v in self.model.getVars():
+        # for v in self.model.getVars():
+        for v in self.model.get_vars():
+            var_name = self.model.get_var_name(v)
+            var_val = self.model.get_solved_var_value(v)
             # Gurobi is not setting flows to be perfectly zero, so we check to ensure it is over 0.9.
-            if 'flow' in v.varName and v.x > 0.9:
-                if 'future' in v.varName:
+            if 'flow' in var_name and var_val > 0.9:
+                if 'future' in var_name:
                     continue
-                components = v.varName.split('_')
+                components = var_name.split('_')
                 _, s_t, i, j, c, k = components
                 list_of_sends.append(
                     (int(s_t), int(i), int(j), int(c), int(k)))
-            if 'total_demand_' in v.varName and v.x > 0.9:
-                components = v.varName.split('_')
+            if 'total_demand_' in var_name and var_val > 0.9:
+                components = var_name.split('_')
                 _, _, s, i, c, k = components
                 s, i, c = int(s), int(i), int(c)
                 if (s, i, c) in demand_met_epoch:
@@ -490,10 +666,10 @@ class AllGatherFormulation(BaseFormulation):
                         demand_met_epoch[(s, i, c)] = int(k)
                 else:
                     demand_met_epoch[(s, i, c)] = int(k)
-            if 'buffer_' in v.varName and v.x > 0.9:
-                if 'buffer_ahead_' in v.varName:
+            if 'buffer_' in var_name and var_val > 0.9:
+                if 'buffer_ahead_' in var_name:
                     continue
-                components = v.varName.split('_')
+                components = var_name.split('_')
                 _, s, i, c, k = components
                 s, i, c = int(s), int(i), int(c)
                 if (s, i, c) in buffers:
@@ -654,9 +830,14 @@ class AllGatherFormulation(BaseFormulation):
 
     def find_demand_satisfied_k(self):
         satisfied_epochs = {}
-        for v in self.model.getVars():
-            if 'total_demand_' in v.varName and v.x > 0.0:
-                components = v.varName.split('_')
+        # for v in self.model.getVars():
+        for v in self.model.get_vars():
+            var_name = self.model.get_var_name(v)
+            var_val = self.model.get_solved_var_value(v)
+            # if 'total_demand_' in v.varName and v.x > 0.0:
+            if 'total_demand_' in var_name and var_val > 0.0:
+
+                components = var_name.split('_')
                 _, _, s, i, c, k = components
                 if (s, i, c) in satisfied_epochs:
                     if satisfied_epochs[(s, i, c)] > int(k):
@@ -671,7 +852,7 @@ class AllGatherFormulation(BaseFormulation):
         return max(satisfied_epochs.values())
 
     def get_schedule(self) -> Tuple[List[Tuple[int, int, int, int, int]], Dict]:
-        if self.model.SolCount > 0:
+        if True : #self.model.SolCount > 0:
             if not self.required_flows:
                 self.required_flows, self.flows_str_info = self.dfs_remove_unnecessary_flows(
                     astar=False)

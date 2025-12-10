@@ -5,6 +5,9 @@ import math
 import pathlib
 from time import time
 from typing import Dict, Tuple, Union
+from copy import deepcopy
+from collections import deque
+import re
 
 from gurobipy import GRB
 from teccl.input_data import *
@@ -18,6 +21,7 @@ from teccl.topologies.ndv2 import NDv2
 from teccl.topologies.amd import AMD
 from teccl.topologies.mesh import Mesh
 from teccl.topologies.topology import Topology
+from teccl.topologies.arbitrary import Arbitrary
 
 
 class TECCLSolver(object):

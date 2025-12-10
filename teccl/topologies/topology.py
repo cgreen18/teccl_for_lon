@@ -18,6 +18,14 @@ class Topology(ABC):
         self.epoch_duration_slow_link = 0.0
         self.node_per_chassis = 0
         self.side_length = topo_input.side_length # Only for Mesh and Torus topology
+        try:
+            self.n_nodes = topo_input.n_nodes # for arbitrary
+            self.adj_list = topo_input.adj_list
+            self.adj_mat = topo_input.adj_mat
+
+        except Exception as e:
+            # pass
+            input(f'e={e}')
         self.construct_topology(topo_input)
         assert len(
             self.capacity) > 0, "Link capacities not set in the construct_topology function"

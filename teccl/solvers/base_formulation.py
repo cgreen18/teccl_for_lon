@@ -4,12 +4,16 @@ import math
 from abc import ABC, abstractmethod
 from itertools import product
 from typing import List
+import sys
+from pathlib import Path
 
 import gurobipy as gp
 import numpy as np
 from teccl.input_data import *
 from teccl.topologies.topology import Topology
 
+# local
+from generic_milp_apis import *
 
 class BaseFormulation(ABC):
     @abstractmethod
@@ -21,7 +25,9 @@ class BaseFormulation(ABC):
         self.user_input = user_input
         self.solver_name = ""
         self.topology = topology
-        self.model = gp.Model('Base')
+
+        # self.model = gp.Model('Base')
+        self.model = GenericMILPAPI()
 
         if user_input.instance.collective == Collective.ALLGATHER:
             self.all_gather_demand_generator()
@@ -118,7 +124,7 @@ class BaseFormulation(ABC):
             where the distance between two nodes is the number of epochs it
             takes for a chunk to travel between them.
         """
-        INF = float("inf")
+        INF = 10**10 #float("inf")
         # epoch_distance is the number of epochs it takes for a chunk to cross the link
         epoch_distance = []
         for i, row in enumerate(self.topology.capacity):
@@ -198,6 +204,7 @@ class BaseFormulation(ABC):
                         self.demand[s][t][device_chunk_map[t] + c * gpus] = 1
         
     def set_gurobi_params(self) -> None:
+        return
         self.model.Params.OutputFlag = self.user_input.gurobi.output_flag
         self.model.Params.TimeLimit = self.user_input.gurobi.time_limit * 60 * 60
         self.model.Params.FeasibilityTol = self.user_input.gurobi.feasibility_tol
