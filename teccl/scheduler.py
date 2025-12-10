@@ -5,6 +5,9 @@ import math
 import pathlib
 from time import time
 from typing import Dict, Tuple, Union
+from copy import deepcopy
+import re
+from collections import deque
 
 from gurobipy import GRB
 from teccl.input_data import *
@@ -17,6 +20,7 @@ from teccl.topologies.dgx2 import DGX2
 from teccl.topologies.ndv2 import NDv2
 from teccl.topologies.amd import AMD
 from teccl.topologies.mesh import Mesh
+from teccl.topologies.arbitrary import Arbitrary
 from teccl.topologies.topology import Topology
 
 
@@ -25,7 +29,7 @@ class TECCLSolver(object):
         self.user_input = user_input
         self.topology_obj = self.get_topology(user_input.topology)
         self.solver = self.get_solver(copy.deepcopy(user_input), self.topology_obj)
-
+        self.comm_type = user_input.instance.collective
     
     def get_topology(self, topology_params: TopologyParams) -> Topology:
         if topology_params.name == "DGX1":
@@ -38,6 +42,8 @@ class TECCLSolver(object):
             return AMD(topology_params)
         elif topology_params.name == "Mesh":
             return Mesh(topology_params)
+        elif topology_params.name == "Arbitrary":
+            return Arbitrary(topology_params)
         else:
             raise NotImplementedError(
                 f"Input topology {topology_params.name} not implemented")
@@ -198,6 +204,7 @@ class TECCLSolver(object):
                 f.write(json_obj)
             print(f'Schedule written to {output_file}')
 
+            return (epoch_result_schedule_solver[best_epochs]["schedule"][1], self.comm_type)
 
         else:
             logging.error("No schedule found with the given parameters")
